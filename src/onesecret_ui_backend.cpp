@@ -29,6 +29,7 @@ const QString kPresetKey = QStringLiteral("preset");
 const QString kMyNameKey = QStringLiteral("myName");
 const QString kAnonProfileKey = QStringLiteral("anonProfile");
 const QString kNameVerifyKey = QStringLiteral("nameVerify");
+const QString kMixOnlyKey = QStringLiteral("mixOnly");
 const QString kDefaultPreset = QStringLiteral("logos.dev");
 const QByteArray kRestMagic = QByteArrayLiteral("OS1R");
 
@@ -153,6 +154,7 @@ void OnesecretUiBackend::onContextReady()
     }
     loadSettings();
     setPreset(presetOrDefault(m_settings.value(kPresetKey).toString(kDefaultPreset)));
+    setMixOnly(m_settings.value(kMixOnlyKey).toBool(false));
     loadNameSettings();
     {
         // Test hook: point DNS lookups at a local responder ("host:port").
@@ -1581,6 +1583,15 @@ void OnesecretUiBackend::choosePreset(QString p)
                                         : QString()));
 }
 
+void OnesecretUiBackend::chooseMixOnly(bool on)
+{
+    saveSetting(kMixOnlyKey, on);
+    setMixOnly(on);
+    if (m_deliveryReady || m_bootstrapping)
+        setDeliveryInfo(on ? QStringLiteral("Mix only applies the next time Basecamp starts the delivery node; until then sends may go out without mix.")
+                           : QStringLiteral("Mix only stays on until Basecamp next starts the delivery node."));
+}
+
 // ---------------------------------------------------------------------------
 // Names and profiles (docs/names.md)
 
@@ -1860,6 +1871,11 @@ QString OnesecretUiBackend::nodeConfig() const
     // bare top-level logLevel would route the whole config through the legacy
     // flat parser, which pins the p2p port to 60000 and breaks a second
     // instance on the same machine (delivery_module v0.2.1 notes, #82).
+    // Mix only: anonymityLevel "Required" mounts mix and routes every send
+    // through it; a send fails instead of falling back to the plain path.
+    if (mixOnly())
+        return QStringLiteral("{\"mode\":\"Core\",\"preset\":\"%1\",\"messagingOverrides\":{\"anonymityLevel\":\"Required\"}}")
+            .arg(preset());
     return QStringLiteral("{\"mode\":\"Core\",\"preset\":\"%1\"}").arg(preset());
 }
 
@@ -1881,7 +1897,11 @@ QString OnesecretUiBackend::networkLabel() const
 void OnesecretUiBackend::applyConnectionStatus(const QString& st)
 {
     const bool was = m_connected;
-    const QString by = m_nodeAdopted ? QStringLiteral(" (node set up by another app)") : QString();
+    // An adopted node keeps the config of the app that created it, so Mix only
+    // cannot be promised there.
+    const QString by = !m_nodeAdopted ? QString()
+                       : mixOnly() ? QStringLiteral(" (node set up by another app, so Mix only is not applied)")
+                                   : QStringLiteral(" (node set up by another app)");
     if (st == QLatin1String("Connected")) {
         m_connected = true;
         setDelivery(QStringLiteral("online"), QStringLiteral("Connected to %1%2.").arg(networkLabel(), by));

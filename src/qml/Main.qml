@@ -33,6 +33,7 @@ Item {
     readonly property string myName: ready && backend && backend.myName ? backend.myName : ""
     readonly property string readerKey: ready && backend && backend.readerKey ? backend.readerKey : ""
     readonly property bool anonProfile: ready && backend ? backend.anonProfile === true : false
+    readonly property bool mixOnly: ready && backend ? backend.mixOnly === true : false
     readonly property string nameVerify: ready && backend && backend.nameVerify ? backend.nameVerify : "off"
     readonly property string nameRecord: ready && backend && backend.nameRecord ? backend.nameRecord : ""
     readonly property bool myNameIsDomain: myName.indexOf(".") !== -1
@@ -180,6 +181,16 @@ Item {
                 variant: root.preset === "logos.test" ? LogosButton.Variant.Primary : LogosButton.Variant.Secondary
                 enabled: root.ready
                 onClicked: root.backend.choosePreset("logos.test")
+            }
+            LogosSwitch {
+                objectName: "mixOnlySwitch"
+                text: "Mix only"
+                checked: root.mixOnly
+                enabled: root.ready
+                onToggled: {
+                    root.backend.chooseMixOnly(checked)
+                    checked = Qt.binding(function() { return root.mixOnly })
+                }
             }
             LogosButton {
                 text: "Refresh"
@@ -758,7 +769,7 @@ Item {
             LogosText {
                 color: Theme.palette.textMuted
                 font.pixelSize: Theme.typography.secondaryText
-                text: (root.keyStore === "keychain" ? "key in Keychain  ·  " : root.keyStore === "file" ? "key in file  ·  " : "") + root.preset
+                text: (root.keyStore === "keychain" ? "key in Keychain  ·  " : root.keyStore === "file" ? "key in file  ·  " : "") + root.preset + (root.mixOnly ? "  ·  mix only" : "")
             }
         }
     }

@@ -46,6 +46,7 @@ public:
     void choosePreset(QString preset) override;
     void chooseName(QString name) override;
     void chooseAnonProfile(bool on) override;
+    void chooseMixOnly(bool on) override;
     void chooseNameVerify(QString mode) override;
     void copyText(QString text) override;
     void refreshStatus() override;

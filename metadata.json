@@ -1,7 +1,7 @@
 {
   "name": "onesecret_ui",
   "display_name": "OneSecret",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "type": "ui_qml",
   "interface": "universal",
   "category": "privacy",
