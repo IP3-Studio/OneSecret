@@ -440,9 +440,100 @@ async function adopt() {
   });
 }
 
+// --self: one instance opens its own link. A message the node sent on the
+// plain path never comes back to it live, and one sent over mix comes back
+// only when the mix send succeeds, so publish() hands every claim, key and
+// read receipt to the other side of the same Basecamp directly. The secret
+// must then open and show as read with no restart. The handoff is checked
+// through its "for this same Basecamp; handing it over directly" log lines.
+// Run once with Mix only off and once with it on (switched on, then the
+// instance restarted so the node is created with anonymityLevel Required).
+const SELF_WAIT = parseInt(process.env.ONESECRET_SELF_WAIT || "120000", 10);
+const SELF_OPEN_WAIT = parseInt(process.env.ONESECRET_SELF_OPEN_WAIT || "180000", 10);
+function selfLog() {
+  const p = path.join(WORK, "A.onesecret.log");
+  return fs.existsSync(p) ? fs.readFileSync(p, "utf-8") : "";
+}
+function handoffs(kind) {
+  return (selfLog().match(new RegExp(`${kind} for this same Basecamp; handing it over directly`, "g")) || []).length;
+}
+function anonymityLevel(peer) {
+  const m = launchLog(peer).match(/anonymityLevel=(\w+)/);
+  return m ? m[1] : "";
+}
+async function selfRead(label) {
+  const before = { claim: handoffs("claim"), release: handoffs("release"), ack: handoffs("ack") };
+  await A.setReaders(1);
+  const body = `self ${label} ${rnd()}`;
+  const s = await A.createSecret(`Self ${label}`, body);
+  log(`${label}: link id ${s.id}`);
+  const t0 = Date.now();
+  await A.openLink(s.link);
+  try { await A.waitOpened(s.id, body, SELF_OPEN_WAIT); } catch (e) {
+    const row = (await A.sent()).find((x) => x.id === s.id);
+    log(`${label}: not open after ${Math.round((Date.now() - t0) / 1000)} s: openState ${await A.rootProp("openState")}; Sent list "${row?.label}"`);
+    throw e;
+  }
+  log(`${label}: opened own link after ${Math.round((Date.now() - t0) / 100) / 10} s with no restart`);
+  const tOpen = Date.now();
+  await A.screenshot(`self-${label}-revealed`);
+  await A.click("revealClose");
+  let row = null;
+  try {
+    await A.waitFor(async () => {
+      row = (await A.sent()).find((x) => x.id === s.id);
+      return row && row.state === "done" && row.label === "Opened" && !!row.readers[0]?.openedAt;
+    }, SELF_WAIT, "the Sent list to show the read confirmed");
+  } finally {
+    row = (await A.sent().catch(() => [])).find((x) => x.id === s.id) || row;
+    log(`${label}: Sent list row: state ${row?.state}, label "${row?.label}", openedAt ${row?.readers?.[0]?.openedAt || "-"}, release sent ${row?.readers?.[0]?.confirmed}`);
+    await A.screenshot(`self-${label}-sent`);
+  }
+  log(`${label}: confirmed ${Math.round((Date.now() - tOpen) / 100) / 10} s after the secret opened`);
+  for (const k of ["claim", "release", "ack"]) {
+    const n = handoffs(k) - before[k];
+    if (n < 1) throw new Error(`no "${k} for this same Basecamp" handoff line in A.onesecret.log`);
+    log(`${label}: ${k} handed over directly ${n} time(s)`);
+  }
+  // The receipt's own network send may still fail after the local handoff;
+  // the Sent list must stay "Opened" and the reader must see no error.
+  await sleep(30000);
+  const row2 = (await A.sent()).find((x) => x.id === s.id);
+  if (row2.label !== "Opened") throw new Error(`Sent list changed to "${row2.label}" after the receipt`);
+  const lastError = await A.rootProp("lastError");
+  log(`${label}: lastError = ${JSON.stringify(lastError)}; openInfo = ${JSON.stringify(await A.rootProp("openInfo"))}`);
+  if (/read receipt/i.test(lastError || "")) throw new Error(`reader shows "${lastError}"`);
+}
+async function self() {
+  // A failed S1 must not hide S2's result.
+  const sstep = (name, fn) => step(name, fn).catch(() => {});
+  await sstep("S1 Mix only off: open your own link, the Sent list shows it read", async () => {
+    await A.start(); await A.waitDelivery();
+    if ((await A.rootProp("mixOnly")) !== false) throw new Error("Mix only is on at the start");
+    log(`S1 node anonymityLevel=${anonymityLevel(A)}`);
+    await selfRead("mix-off");
+  });
+  await sstep("S2 Mix only on: open your own link, the Sent list shows it read", async () => {
+    // Start fresh, so nothing S1 left on screen covers the switch.
+    if (A.insp) await A.stop();
+    await A.start(); await A.waitDelivery();
+    await A.click("mixOnlySwitch");
+    await A.waitFor(async () => (await A.rootProp("mixOnly")) === true, 5000, "Mix only on");
+    log(`S2 after the switch: ${await A.rootProp("deliveryInfo")}`);
+    await A.stop();
+    await A.start(); await A.waitDelivery();
+    if ((await A.rootProp("mixOnly")) !== true) throw new Error("Mix only did not survive the restart");
+    const level = anonymityLevel(A);
+    log(`S2 node anonymityLevel=${level}; deliveryInfo: ${await A.rootProp("deliveryInfo")}`);
+    if (level !== "Required") throw new Error(`node created with anonymityLevel=${level}, expected Required`);
+    await selfRead("mix-only");
+  });
+}
+
 async function main() {
   if (process.argv.includes("--smoke")) return smoke();
   if (process.argv.includes("--adopt")) return adopt();
+  if (process.argv.includes("--self")) return self();
   dns = await startDns();
   log(`local DNS responder on 127.0.0.1:${dnsPort}`);
   await A.start(); await B.start();

@@ -1149,6 +1149,13 @@ void OnesecretUiBackend::burnSecret(QString id)
     if (isLive(it->state) || (it->state == QLatin1String("done") && unacked)) {
         finishSecret(*it, QStringLiteral("burned"), nowMs());
         rebuildSentList();
+        // This Basecamp may also hold the key as a reader, waiting for a
+        // passphrase (someone opening their own link). Burning destroys that
+        // copy too.
+        auto c = m_claims.find(id);
+        if (c != m_claims.end() && c->state == QLatin1String("release-held"))
+            finishClaim(*c, QStringLiteral("burned"),
+                        QStringLiteral("You burned this secret before it was opened."));
     }
 }
 
@@ -1293,8 +1300,10 @@ void OnesecretUiBackend::publishClaimBeacon(Claim& c)
 {
     // A send before the node has peers fails with a transient error. Leave it
     // to the sweep (and to the connection handler) once the node is connected.
-    if (!m_deliveryReady || !m_connected)
+    if (!m_deliveryReady || !m_connected) {
+        testLog(QStringLiteral("claim not sent yet: the node is %1").arg(m_deliveryReady ? "not connected" : "not ready"));
         return;
+    }
     // The name tag: the reader key, and the name if any, readable by link
     // holders only. Senders without names support ignore the field.
     osc::Bytes nm;
@@ -1402,6 +1411,15 @@ bool OnesecretUiBackend::tryOpen(Claim& c, const QJsonObject& rel, const QString
         c.state = QStringLiteral("release-held");
         saveClaim(c);
         rebuildPendingList();
+        // A release can arrive for a claim that is not on screen (a resend at
+        // start, or a second copy of our own release); do not take over the
+        // view for it.
+        if (!openId().isEmpty() && openId() != id) {
+            osc::wipe(kWrap);
+            osc::wipe(kRel);
+            osc::wipe(C);
+            return false;
+        }
         return bail(QStringLiteral("needs-passphrase"),
                     QStringLiteral("The key has arrived. This secret also needs a passphrase: enter it and open the link again."));
     }
@@ -1912,6 +1930,8 @@ void OnesecretUiBackend::applyConnectionStatus(const QString& st)
         m_connected = false;
         setDelivery(QStringLiteral("offline"), QStringLiteral("Not connected. Pending secrets wait for the node."));
     }
+    if (m_connected != was)
+        testLog(QStringLiteral("connection status %1").arg(st));
     if (m_connected && !was) {
         beaconSweep();   // pending claims ask now rather than at the next minute
         resendUnconfirmedReleases();
@@ -2362,6 +2382,10 @@ void OnesecretUiBackend::onSendFailed(const QString& kind, const QString& failur
         return;
     }
     testLog(QStringLiteral("send failed: %1 %2 %3").arg(what, failure, error));
+    // A receipt for a secret this Basecamp sent was already handed over
+    // locally (see publish), so the network copy failing changes nothing.
+    if (what == QLatin1String("ack") && m_secrets.contains(kind.section(QLatin1Char(':'), 1, 1)))
+        return;
     if (what == QLatin1String("claim")) {
         setDeliveryInfo(QStringLiteral("The request could not be sent yet; it will be retried."));
         return;
@@ -2416,13 +2440,42 @@ void OnesecretUiBackend::unsubscribeTopic(const QString& topic)
 
 void OnesecretUiBackend::publish(const QString& topic, const osc::Bytes& from, QJsonObject obj, const QString& kind)
 {
-    if (!m_deliveryReady) {
-        setLastError(QStringLiteral("Not connected yet; %1 will be sent once the node is up.").arg(kind.section(QLatin1Char(':'), 0, 0)));
-        return;
-    }
     obj[QStringLiteral("v")] = 1;
     obj[QStringLiteral("from")] = b64(from);
     const QByteArray payload = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+
+    // The sender and the reader can be the same Basecamp (someone opening
+    // their own link). A node does not get back its own messages sent on the
+    // plain relay path, and a message sent over mix comes back only if the
+    // mix send succeeds, so the claim, the key or the read receipt could
+    // stall until the next restart. When this Basecamp also holds the other
+    // side of the topic, hand the message to it directly as well (claims are
+    // only sent while connected, so opening your own link still needs the
+    // node to be online). Each
+    // handler checks the MAC as it does for network messages, and a copy
+    // that also arrives over the network is ignored (a known reader gets the
+    // same envelope again, a finished claim drops a late key, a receipt key
+    // is wiped once used). Deferred so neither side's records change while
+    // the caller is still working on them.
+    const QString t = obj.value(QStringLiteral("t")).toString();
+    const bool toSender = t == QLatin1String("claim") || t == QLatin1String("ack");
+    const bool toReader = t == QLatin1String("release") || t == QLatin1String("gone");
+    const bool local = (toSender && m_topicToSecret.contains(topic)) || (toReader && m_topicToClaim.contains(topic));
+    if (local) {
+        testLog(QStringLiteral("%1 for this same Basecamp; handing it over directly").arg(t));
+        QTimer::singleShot(0, this, [this, topic, payload]() {
+            onWireMessage(QString(), topic, payload, QStringLiteral("local"));
+        });
+    }
+
+    if (!m_deliveryReady) {
+        // A receipt handed over locally has no other recipient, and receipts
+        // are not sent again, so do not promise a later send.
+        if (local && t == QLatin1String("ack"))
+            return;
+        setLastError(QStringLiteral("Not connected yet; %1 will be sent once the node is up.").arg(kind.section(QLatin1Char(':'), 0, 0)));
+        return;
+    }
     modules().delivery_module.sendAsync(topic, payload, [this, kind](LogosResult r) {
         if (!r.success) {
             onSendFailed(kind, QString(), r.getError());

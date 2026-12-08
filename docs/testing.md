@@ -76,6 +76,24 @@ the host log of the current launch.
 
 The hooks are read from the environment only; Basecamp never sets them.
 
+### Opening your own link
+
+`node tests/two-party.mjs --self` (same environment variables) runs one instance that
+opens a link it created itself. A node never gets back a message it sent on the plain
+path, and gets back one sent over mix only when the mix send succeeds. So when the same
+Basecamp holds both sides of a secret, OneSecret hands each claim, key and read receipt
+to the other side directly, and logs "claim (or release, ack) for this same Basecamp;
+handing it over directly" to `<work>/A.onesecret.log`.
+
+| Step | Checks |
+|---|---|
+| S1 | Mix only off (`anonymityLevel=Preferred` in the host log): create a one-read secret, open it on the same instance with no restart, the Sent list says Opened, the log has a handoff line for the claim, the key and the receipt, and 30 s later the list still says Opened and the reader shows no receipt error |
+| S2 | The same after switching Mix only on and restarting the instance, which must create the node with `anonymityLevel=Required` |
+
+`ONESECRET_SELF_OPEN_WAIT` (default 180000) sets how long to wait for the secret to open
+and `ONESECRET_SELF_WAIT` (default 120000) how long to wait for the Sent list, both in
+milliseconds.
+
 ## Not covered automatically
 
 - Expiry (the minimum lifetime is one hour).
