@@ -525,7 +525,7 @@ Item {
                                         text: (modelData.openedAt ? "Read " + modelData.openedAt : "Key released " + modelData.releasedAt + ", read not yet confirmed")
                                               + "  ·  device " + modelData.fp
                                               + root.readerName(modelData)
-                                              + (modelData.confirmed && !modelData.openedAt ? "  ·  release stored" : "")
+                                              + (modelData.confirmed && !modelData.openedAt ? "  ·  release sent" : "")
                                     }
                                 }
                                 LogosText {

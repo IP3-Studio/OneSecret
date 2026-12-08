@@ -43,6 +43,7 @@ Steps, all against the live `logos.dev` fleet:
 | 12 | B opens as `nobody.test` with A's verification on DNS and no record: served at once, not verified |
 | 13 | B opens as `alice.test` with a TXT record listing B's key on the local DNS responder: bound, then DNS-verified after the receipt |
 | 14 | B opens as the Logos name `onesecret-test` with A's verification on Logos names and no names module on the dev host: served, not verified |
+| 15 | Neither A nor B shows a send error after all of the above. Repeated claims, receipts and releases are byte-identical, and relays drop them as already seen; that counts as sent |
 
 Results on 23 October 2026: all fifteen steps pass on macOS (Apple Silicon) and, through the
 `linux-two-party` workflow, on Linux x86_64 and Linux ARM64 runners. The online open takes
@@ -55,11 +56,31 @@ logs as artefacts.
 
 Screenshots and both instance logs land in the work directory.
 
+### Adopting a node another app created
+
+`node tests/two-party.mjs --adopt` (same environment variables) runs four steps in which
+the instance's delivery node is created before OneSecret's own `createNode`, through the
+test hook `ONESECRET_TEST_FOREIGN_NODE` (`<preset>`, `<preset>,started`,
+`<preset>,stopped`, or a whole `createNode` config beginning with `{`). OneSecret's
+`createNode` is then refused with "already initialized" and it has to adopt the node.
+OneSecret's own setup lines go to the file named by `ONESECRET_TEST_LOG`
+(`<work>/A.onesecret.log`); the step checks count `DeliveryModuleImpl::start called` in
+the host log of the current launch.
+
+| Step | Checks |
+|---|---|
+| A1 | A node on a private kernel-only network (cluster 42) that was never started: the status line says the node another app set up is on a network OneSecret does not recognise and that it expects logos.dev, and OneSecret does not start the node. A `logos.test` node is not used here: creating one starts RLN membership provisioning against the testnet |
+| A2 | A node on `logos.dev` whose start is still in flight: OneSecret waits for it without a second start (one start call in all), shows "node set up by another app", and a secret goes from A to B |
+| A3 | A node on `logos.dev` that was created and never started: OneSecret waits about 3 minutes, never starts it, and then says the node is not running yet and another app may still be starting it |
+| A4 | A node on `logos.dev` that was stopped: OneSecret saw the stop, so it starts the node itself (one start call), and a secret goes from A to B |
+
+The hooks are read from the environment only; Basecamp never sets them.
+
 ## Not covered automatically
 
 - Expiry (the minimum lifetime is one hour).
 - A 64 KB body.
-- The Basecamp Chat app owning the delivery node.
+- The Basecamp Chat app owning the delivery node (the `--adopt` steps stand in for it).
 
 ## Lessons from the first runs
 
@@ -70,6 +91,18 @@ Screenshots and both instance logs land in the work directory.
   click-swallowing MouseArea there covered the dialog's buttons.
 - A claim beacon sent before the node has peers fails with a transient error. Beacons
   now wait for the connected state.
+- With delivery_module 0.4, `start()` returns once dispatched and the node reports
+  completion later, so OneSecret polls the node's `IsRunning` item before it counts the
+  node as ready. A failed setup is retried every minute, and every minute any secret or
+  request whose subscribe gave up is subscribed again.
+- A second `start()` while another start is in flight fails, and delivery_module then
+  stops the node under the app that started it. So OneSecret starts a node that is not
+  running only when it saw a failed start or a stop (`nodeStarted` false, `nodeStopped`)
+  and no start of its own is in flight; otherwise it waits up to 3 minutes and tries
+  again a minute later. A node that is stopped while OneSecret uses it is started again
+  within a minute, and every topic is subscribed again.
+- Over mix, `messageSent` arrives when the message propagates, with no store check. The
+  sender's list therefore says "release sent", never "stored".
 - Test instances run with `ONESECRET_NO_KEYCHAIN=1`, so the at-rest key stays in a file and
   no Keychain dialog can appear in a headless run. The Keychain path is checked separately
   with `ONESECRET_ALLOW_KEYCHAIN=1 node tests/two-party.mjs --smoke`, which keeps the real

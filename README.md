@@ -81,7 +81,7 @@ Download the `.lgx` for your platform from the
 | `onesecret_ui-linux-aarch64.lgx` | Linux ARM64 |
 
 In Basecamp open **Modules**, click **Install LGX Package**, select the file, and
-**Load** it. Requires Basecamp 0.3.2 or later. Release files are unsigned; each one
+**Load** it. Requires Basecamp 0.4.0 or later. Release files are unsigned; each one
 ships with a `.sha256` file to compare against.
 
 CLI alternative:
@@ -154,8 +154,10 @@ Two public presets exist and both parties must use the same one:
 - `logos.test`. The preset the Basecamp Chat app uses. Since October 2026 sending on
   it needs a funded RLN membership, which the RLN Membership app registers.
 
-If another app such as Chat already started the delivery node, OneSecret uses that node
-and inherits its preset. The footer shows which preset is live.
+If another app such as Chat already set up the delivery node, OneSecret uses that node
+and inherits its preset. The footer shows which network the node is on, and warns when
+it is not the one chosen here. If that node is still starting, OneSecret waits for it
+and does not start it a second time.
 
 ## Limits
 

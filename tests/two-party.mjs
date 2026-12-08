@@ -138,6 +138,10 @@ class Peer {
       ONESECRET_DNS_SERVER: dnsPort ? `127.0.0.1:${dnsPort}` : "",
       // A headless run must never raise a Keychain dialog; the smoke mode may opt in.
       ONESECRET_NO_KEYCHAIN: process.env.ONESECRET_ALLOW_KEYCHAIN ? "" : "1",
+      // Adopt-path test hook (--adopt): a node made first, as another app would.
+      ONESECRET_TEST_FOREIGN_NODE: this.foreignNode || "",
+      // OneSecret's own delivery setup lines, kept apart from the host log.
+      ONESECRET_TEST_LOG: path.join(WORK, `${this.name}.onesecret.log`),
     };
     if (QML) env.DEV_QML_PATH = QML; else env.LOGOS_QML_HOT_RELOAD = "0";
     const out = fs.openSync(this.logPath, "a");
@@ -354,8 +358,91 @@ async function smoke() {
   }
 }
 
+// --adopt: the delivery node is created before OneSecret's own createNode
+// (ONESECRET_TEST_FOREIGN_NODE), so OneSecret has to adopt it. It must warn
+// when the node is on another network, wait for a node another app may be
+// starting (never start it a second time), and start a not-running node only
+// after it saw a failed start or a stop.
+function launchLog(peer) {
+  const all = fs.readFileSync(peer.logPath, "utf-8");
+  return all.slice(all.lastIndexOf("===== launch "));
+}
+function startCalls(peer) {
+  return (launchLog(peer).match(/DeliveryModuleImpl::start called/g) || []).length;
+}
+// An adopt step that fails stops A and lets the next step run on a fresh launch.
+async function astep(name, fn) {
+  try { await step(name, fn); } catch { await A.stop().catch((e) => log(`A: stop: ${e.message}`)); }
+}
+async function adopt() {
+  // A1 uses a private kernel-only network (cluster 42, no entry nodes): a
+  // logos.test node would start RLN membership provisioning against the
+  // testnet, which a test must not do.
+  await astep("A1 adopted node on another network, never started: plain network warning, no start", async () => {
+    A.foreignNode = JSON.stringify({ entryLayer: "kernel", kernelConf: { clusterId: 42, relay: true } });
+    await A.start();
+    let info = "";
+    await A.waitFor(async () => {
+      info = await A.rootProp("deliveryInfo");
+      return /The delivery node another app set up is on a network OneSecret does not recognise\. OneSecret expects logos\.dev/.test(info);
+    }, 60000, "the network warning");
+    log(`A1 deliveryInfo: ${info}`);
+    await sleep(20000);
+    const st = await A.rootProp("deliveryState");
+    log(`A1 after 20 s: ${st}: ${await A.rootProp("deliveryInfo")}; start calls ${startCalls(A)}`);
+    if (st !== "starting") throw new Error(`state ${st}`);
+    if (startCalls(A) !== 0) throw new Error(`OneSecret started a node nobody reported failed or stopped`);
+    await A.screenshot("A1-adopt-other-network");
+    await A.stop();
+  });
+  await astep("A2 adopted node on logos.dev, start in flight: waits for it, then works", async () => {
+    A.foreignNode = "logos.dev,started";
+    await A.start(); await B.start();
+    await Promise.all([A.waitDelivery(), B.waitDelivery()]);
+    const info = await A.rootProp("deliveryInfo");
+    log(`A2 deliveryInfo: ${info}; start calls ${startCalls(A)}`);
+    if (!/set up by another app/.test(info) || /expects/.test(info)) throw new Error(`deliveryInfo: ${info}`);
+    if (startCalls(A) !== 1) throw new Error(`start called ${startCalls(A)} times; only the other app should start it`);
+    const body = `adopted ${rnd()}`;
+    const s = await A.createSecret("Adopted", body);
+    await B.openLink(s.link);
+    await B.waitOpened(s.id, body, 120000);
+    await B.click("revealClose");
+    await A.waitFor(async () => (await A.sent()).find((x) => x.id === s.id)?.state === "done", 90000, "A shows Opened");
+    await A.screenshot("A2-adopt-started");
+    await A.stop();
+  });
+  await astep("A3 adopted node on logos.dev, never started: waits about 3 minutes, never starts it", async () => {
+    A.foreignNode = "logos.dev";
+    const t0 = Date.now();
+    await A.start();
+    await A.waitFor(async () => (await A.rootProp("deliveryState")) === "error", 240000, "the wait to run out");
+    const info = await A.rootProp("deliveryInfo");
+    log(`A3 after ${Math.round((Date.now() - t0) / 1000)} s: ${info}; start calls ${startCalls(A)}`);
+    if (!/not running yet\. Another app may still be starting it\./.test(info)) throw new Error(`deliveryInfo: ${info}`);
+    if (startCalls(A) !== 0) throw new Error(`OneSecret started the node ${startCalls(A)} times`);
+    await A.screenshot("A3-adopt-never-started");
+    await A.stop();
+  });
+  await astep("A4 adopted node on logos.dev that was stopped: started here, then works", async () => {
+    A.foreignNode = "logos.dev,stopped";
+    const t0 = Date.now();
+    await A.start(); await A.waitDelivery();
+    log(`A4 connected ${Math.round((Date.now() - t0) / 1000)} s after launch; start calls ${startCalls(A)}`);
+    if (startCalls(A) !== 1) throw new Error(`start called ${startCalls(A)} times, expected 1 (OneSecret's)`);
+    const body = `adopted stopped ${rnd()}`;
+    const s = await A.createSecret("Adopted stopped", body);
+    await B.openLink(s.link);
+    await B.waitOpened(s.id, body, 120000);
+    await B.click("revealClose");
+    await A.waitFor(async () => (await A.sent()).find((x) => x.id === s.id)?.state === "done", 90000, "A shows Opened");
+    await A.screenshot("A4-adopt-stopped");
+  });
+}
+
 async function main() {
   if (process.argv.includes("--smoke")) return smoke();
+  if (process.argv.includes("--adopt")) return adopt();
   dns = await startDns();
   log(`local DNS responder on 127.0.0.1:${dnsPort}`);
   await A.start(); await B.start();
@@ -465,7 +552,7 @@ async function main() {
     await B.stop();
     await A.start(); await A.waitDelivery();
     await A.waitFor(async () => (await A.sent()).find((x) => x.id === s5.id)?.served === 1, 240000, "A released from the stored claim");
-    await A.waitFor(async () => (await A.sent()).find((x) => x.id === s5.id)?.readers[0]?.confirmed === true, 120000, "release confirmed by a store node");
+    await A.waitFor(async () => (await A.sent()).find((x) => x.id === s5.id)?.readers[0]?.confirmed === true, 120000, "release reported sent");
     await B.start(); await B.waitDelivery();
     await B.waitOpened(s5.id, body, 240000);
     await B.screenshot("07-recovered");
@@ -607,6 +694,16 @@ async function main() {
     await A.screenshot("14-logos-name");
     await B.setName("");
     await A.setVerify("off");
+  });
+
+  // Repeated claims, receipts and releases are byte-identical, so relays drop
+  // them as already seen. That must not show up as a send error.
+  await step("15 no send error shown after all of the above", async () => {
+    for (const p of [A, B]) {
+      const e = await p.rootProp("lastError");
+      log(`${p.name}.lastError = ${JSON.stringify(e)}`);
+      if (/Could not send/.test(e || "")) throw new Error(`${p.name}: ${e}`);
+    }
   });
 }
 

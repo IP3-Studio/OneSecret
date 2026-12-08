@@ -67,7 +67,8 @@ private:
         QString how;            // "dns" or "names": which verifier listed it
         qint64 releasedAt = 0;
         qint64 openedAt = 0;    // acknowledged read
-        bool confirmed = false; // a store node holds the release
+        bool confirmed = false; // the node reported the release sent (messageSent);
+                                // over mix that means it went out, not that a store node kept it
     };
     // A secret this Basecamp holds (sender side). Mirrors secrets/<id>.sec.
     // States: new (nobody served yet), open (some readers served, more allowed),
@@ -145,6 +146,8 @@ private:
     void releaseTo(const QString& id, const osc::Bytes& R, const osc::Bytes& n, const osc::Bytes& N,
                    const QString& name, bool listed, const QString& how = {});
     void publishRelease(const Secret& s, const Reader& r);
+    void resendUnconfirmedReleases();
+    QSet<QString> m_releasesResent;        // secret ids swept since this start
     Reader* findReader(Secret& s, const osc::Bytes& R);
     int servedCount(const Secret& s) const { return s.readers.size(); }
     bool readsRemain(const Secret& s) const { return s.readers.size() < s.maxReads; }
@@ -209,16 +212,54 @@ private:
     bool m_eventsArmed = false;
     bool m_deliveryReady = false;
     bool m_connected = false;      // node reports Connected or PartiallyConnected
-    bool m_nodeAdopted = false;
+    bool m_nodeAdopted = false;    // another module created the node
+    bool m_nodeCreatedHere = false; // this backend's createNode succeeded
     bool m_bootstrapping = false;
+    // A failed start or a stop was seen (broadcast events) and no start
+    // succeeded since: the only case in which a not-running node is started
+    // without waiting for another app. m_startError is that event's message.
+    bool m_nodeNeedsStart = false;
+    QString m_startError;
+    bool m_ownStartPending = false;  // our start() is dispatched, no nodeStarted yet
+    quint64 m_bootGeneration = 0;  // ignores late callbacks of an abandoned attempt
+    QString m_nodeNetwork;         // network the running node is on, from its store nodes; "" unknown
+    QString m_networkNote;         // plain warning appended to deliveryInfo, if any
     QList<std::function<void(bool)>> m_readyWaiters;
     QHash<QString, QString> m_topicToSecret;
     QHash<QString, QString> m_topicToClaim;
-    QHash<QString, QString> m_requestKinds;   // requestId -> "release:<id>" etc.
+    QSet<QString> m_subscribing;              // topics with a subscribe in flight
+    // message hash -> "release:<id>" etc. Bounded, oldest evicted first.
+    QHash<QString, QString> m_requestKinds;
+    QQueue<QString> m_requestOrder;
+    // messageSent / messageError for a hash the sendAsync reply has not told
+    // us yet. Bounded FIFO; reconciled when the reply arrives.
+    struct EarlyEvent {
+        bool sent = false;
+        QString failure;
+        QString error;
+    };
+    QHash<QString, EarlyEvent> m_earlyEvents;
+    QQueue<QString> m_earlyOrder;
     QSet<QString> m_seenHashes;
     QQueue<QString> m_seenOrder;
     QSet<QString> m_ownFroms;
     void ensureDelivery(std::function<void(bool)> done);
+    void finishBootstrap(bool ok, const QString& error = {});
+    static void testLog(const QString& line);
+    void checkNodeNetwork(quint64 gen, std::function<void()> next);
+    void startOwnedNode(quint64 gen);
+    void awaitNodeRunning(quint64 gen, int poll, bool mayStart);
+    void nodeRunning(quint64 gen);
+    static QString networkOfStoreNodes(const QString& storeNodesJson);
+    void resubscribeAll();
+    void subscribeSecret(const QString& id);
+    void subscribeClaim(const QString& id, bool askQuickly);
+    void bufferEarlyEvent(const QString& hash, const EarlyEvent& ev);
+    QString takeRequestKind(const QString& hash, bool* found);
+    void applyConnectionStatus(const QString& status);
+    QString networkLabel() const;
+    void onSendSucceeded(const QString& kind);
+    void onSendFailed(const QString& kind, const QString& failure, const QString& error);
     void subscribeTopic(const QString& topic, std::function<void(bool)> done);
     void unsubscribeTopic(const QString& topic);
     void publish(const QString& topic, const osc::Bytes& from, QJsonObject obj, const QString& kind);

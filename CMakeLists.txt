@@ -9,7 +9,7 @@ endif()
 
 # Derive the module name from metadata.json — single source of truth.
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/metadata.json" METADATA_JSON)
-string(JSON MODULE_NAME GET ${METADATA_JSON} name)
+string(JSON MODULE_NAME GET "${METADATA_JSON}" name)
 
 # Universal UI module: the .rep plus the *Backend class are hand-written; the
 # generated *Plugin glue is compiled automatically. libcrypto reaches the plugin

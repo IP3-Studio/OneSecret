@@ -22,6 +22,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
 
 namespace {
 const QString kPresetKey = QStringLiteral("preset");
@@ -48,6 +49,14 @@ constexpr qint64 kClaimMaxAgeMs = 14 * kDayMs;
 constexpr int kSeenCap = 4000;
 constexpr int kSubscribeRetries = 6;
 constexpr int kSubscribeRetryMs = 3000;
+// Node start (delivery_module 0.4 start() only dispatches): poll IsRunning
+// every 2 s for up to 3 minutes, for our own start and for a node another app
+// may be starting (a start can block for a long time on relay reconnect
+// backoff). The sweep then tries again.
+constexpr int kStartPollMs = 2000;
+constexpr int kStartWaitPolls = 90;
+constexpr int kRequestKindsCap = 500;
+constexpr int kEarlyEventsCap = 64;
 // Reader-name verification (docs/names.md): one bounded DNS lookup per new
 // reader when the sender has switched it on. A secret is never held back by
 // it: timeouts, errors and overflow all serve the claim unverified.
@@ -97,6 +106,12 @@ OnesecretUiBackend::OnesecretUiBackend()
     QObject::connect(&m_sweepTimer, &QTimer::timeout, &m_sweepTimer, [this]() {
         expireSweep();
         beaconSweep();
+        // A failed start is tried again, and topics a slow start left
+        // unsubscribed are picked up.
+        if (m_deliveryReady)
+            resubscribeAll();
+        else if (m_eventsArmed && !m_bootstrapping)
+            ensureDelivery([](bool) {});
     });
 }
 
@@ -153,40 +168,12 @@ void OnesecretUiBackend::onContextReady()
     rebuildPendingList();
     m_sweepTimer.start();
 
-    setDelivery(QStringLiteral("starting"), QStringLiteral("Starting the delivery node…"));
-    ensureDelivery([this](bool ok) {
-        if (!ok)
-            return;
-        // Re-arm every topic this Basecamp still answers for or waits on. With
-        // store catch-up (delivery_module 0.3+) a resubscribe reuses the
-        // persisted backfill record, so claims and releases that arrived while
-        // we were down are replayed with source "history".
-        for (auto it = m_secrets.begin(); it != m_secrets.end(); ++it) {
-            const QString id = it.key();
-            subscribeTopic(it->topic, [this, id](bool sok) {
-                auto s = m_secrets.find(id);
-                if (s == m_secrets.end() || !sok)
-                    return;
-                s->subscribed = true;
-                // A release that was never confirmed by a store node may have
-                // been lost on the way out; send it again, same key, same R.
-                for (const Reader& r : s->readers)
-                    if (!r.confirmed && !r.release.isEmpty())
-                        publishRelease(*s, r);
-            });
-        }
-        for (auto it = m_claims.begin(); it != m_claims.end(); ++it) {
-            const QString id = it.key();
-            subscribeTopic(it->topic, [this, id](bool sok) {
-                auto c = m_claims.find(id);
-                if (c == m_claims.end() || !sok)
-                    return;
-                c->subscribed = true;
-                if (c->state == QLatin1String("claiming"))
-                    publishClaimBeacon(*c);
-            });
-        }
-    });
+    // Once the node is up, finishBootstrap re-arms every topic this Basecamp
+    // still answers for or waits on (resubscribeAll). With store catch-up
+    // (delivery_module 0.3+) a resubscribe reuses the persisted backfill
+    // record, so claims and releases that arrived while we were down are
+    // replayed with source "history".
+    ensureDelivery([](bool) {});
 }
 
 // ---------------------------------------------------------------------------
@@ -751,14 +738,8 @@ void OnesecretUiBackend::createSecret(QString name, QString body, int ttlHours, 
         rebuildSentList();
 
         ensureDelivery([this, id](bool ok) {
-            auto it = m_secrets.find(id);
-            if (!ok || it == m_secrets.end())
-                return;
-            subscribeTopic(it->topic, [this, id](bool sok) {
-                auto s2 = m_secrets.find(id);
-                if (s2 != m_secrets.end())
-                    s2->subscribed = sok;
-            });
+            if (ok)
+                subscribeSecret(id);
         });
     } catch (const std::exception& e) {
         setLastError(QStringLiteral("Could not create the secret: %1").arg(e.what()));
@@ -955,6 +936,25 @@ void OnesecretUiBackend::publishRelease(const Secret& s, const Reader& r)
     if (r.release.isEmpty())
         return;
     publish(s.topic, s.from, r.release, QStringLiteral("release:") + s.id + QLatin1Char(':') + r.fp);
+}
+
+// A release the node never reported sent (no messageSent) may have been lost
+// on the way out; send it again once per start, same key, same R. delivery_module
+// 0.4 refuses a send while the node has no peers and does not retry it, so this
+// waits for the connected state. A release that is still not confirmed waits
+// for the next start, a new claim from its reader, the receipt or the expiry.
+void OnesecretUiBackend::resendUnconfirmedReleases()
+{
+    if (!m_connected)
+        return;
+    for (auto it = m_secrets.begin(); it != m_secrets.end(); ++it) {
+        if (!it->subscribed || m_releasesResent.contains(it.key()))
+            continue;
+        m_releasesResent.insert(it.key());
+        for (const Reader& r : it->readers)
+            if (!r.confirmed && !r.release.isEmpty())
+                publishRelease(*it, r);
+    }
 }
 
 OnesecretUiBackend::Reader* OnesecretUiBackend::findReader(Secret& s, const osc::Bytes& R)
@@ -1283,24 +1283,7 @@ void OnesecretUiBackend::startClaim(Claim& c)
             showOpen(id, QStringLiteral("claiming"), QStringLiteral("The delivery node is not available yet; will retry."));
             return;
         }
-        subscribeTopic(it->topic, [this, id](bool sok) {
-            auto c2 = m_claims.find(id);
-            if (c2 == m_claims.end())
-                return;
-            c2->subscribed = sok;
-            if (!sok)
-                return;
-            publishClaimBeacon(*c2);
-            // While the sender may well be online right now, ask again twice
-            // quickly; after that the 60 s sweep takes over at a 10-minute cadence.
-            for (int delay : {15000, 40000}) {
-                QTimer::singleShot(delay, [this, id]() {
-                    auto c3 = m_claims.find(id);
-                    if (c3 != m_claims.end() && c3->state == QLatin1String("claiming") && c3->subscribed)
-                        publishClaimBeacon(*c3);
-                });
-            }
-        });
+        subscribeClaim(id, true);
     });
 }
 
@@ -1592,7 +1575,10 @@ void OnesecretUiBackend::choosePreset(QString p)
     saveSetting(kPresetKey, p);
     setPreset(p);
     if (m_deliveryReady)
-        setDeliveryInfo(QStringLiteral("Preset %1 applies the next time Basecamp starts the delivery node.").arg(p));
+        setDeliveryInfo(QStringLiteral("Preset %1 applies the next time Basecamp starts the delivery node.%2")
+                            .arg(p, p == QLatin1String("logos.test")
+                                        ? QStringLiteral(" On logos.test, sending needs a network membership.")
+                                        : QString()));
 }
 
 // ---------------------------------------------------------------------------
@@ -1857,14 +1843,16 @@ void OnesecretUiBackend::refreshStatus()
 {
     expireSweep();
     beaconSweep();
-    if (m_deliveryReady)
+    if (m_deliveryReady) {
         refreshConnection();
-    else
+        resubscribeAll();
+    } else {
         ensureDelivery([](bool) {});
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Delivery glue (delivery_module 0.3.x)
+// Delivery glue (delivery_module 0.4.x)
 
 QString OnesecretUiBackend::nodeConfig() const
 {
@@ -1878,7 +1866,82 @@ QString OnesecretUiBackend::nodeConfig() const
 void OnesecretUiBackend::setDelivery(const QString& state, const QString& info)
 {
     setDeliveryState(state);
-    setDeliveryInfo(info);
+    setDeliveryInfo(m_networkNote.isEmpty() ? info : info + QLatin1Char(' ') + m_networkNote);
+}
+
+// What the status line calls the network: the one the node is actually on
+// when its store nodes tell us, else the chosen preset.
+QString OnesecretUiBackend::networkLabel() const
+{
+    if (!m_nodeNetwork.isEmpty())
+        return m_nodeNetwork;
+    return m_nodeAdopted ? QStringLiteral("the network") : preset();
+}
+
+void OnesecretUiBackend::applyConnectionStatus(const QString& st)
+{
+    const bool was = m_connected;
+    const QString by = m_nodeAdopted ? QStringLiteral(" (node set up by another app)") : QString();
+    if (st == QLatin1String("Connected")) {
+        m_connected = true;
+        setDelivery(QStringLiteral("online"), QStringLiteral("Connected to %1%2.").arg(networkLabel(), by));
+    } else if (st == QLatin1String("PartiallyConnected")) {
+        m_connected = true;
+        setDelivery(QStringLiteral("partial"), QStringLiteral("Partially connected to %1%2.").arg(networkLabel(), by));
+    } else {
+        m_connected = false;
+        setDelivery(QStringLiteral("offline"), QStringLiteral("Not connected. Pending secrets wait for the node."));
+    }
+    if (m_connected && !was) {
+        beaconSweep();   // pending claims ask now rather than at the next minute
+        resendUnconfirmedReleases();
+    }
+}
+
+namespace {
+// getNodeInfo values are plain strings; tolerate a JSON-quoted one.
+QString infoText(const QVariant& v)
+{
+    QString s = v.toString().trimmed();
+    if (s.size() >= 2 && s.startsWith(QLatin1Char('"')) && s.endsWith(QLatin1Char('"')))
+        s = s.mid(1, s.size() - 2);
+    return s;
+}
+} // namespace
+
+// The node's StoreNodes info item lists its preset's store nodes, whose host
+// names carry the fleet: *.logos.dev.status.im or *.logos.test.status.im.
+QString OnesecretUiBackend::networkOfStoreNodes(const QString& storeNodes)
+{
+    if (storeNodes.contains(QLatin1String(".logos.dev.status.im")))
+        return QStringLiteral("logos.dev");
+    if (storeNodes.contains(QLatin1String(".logos.test.status.im")))
+        return QStringLiteral("logos.test");
+    return {};
+}
+
+void OnesecretUiBackend::bufferEarlyEvent(const QString& hash, const EarlyEvent& ev)
+{
+    if (hash.isEmpty())
+        return;
+    if (m_earlyEvents.contains(hash))
+        m_earlyOrder.removeOne(hash);
+    m_earlyEvents.insert(hash, ev);
+    m_earlyOrder.enqueue(hash);
+    while (m_earlyOrder.size() > kEarlyEventsCap)
+        m_earlyEvents.remove(m_earlyOrder.dequeue());
+}
+
+QString OnesecretUiBackend::takeRequestKind(const QString& hash, bool* found)
+{
+    auto it = m_requestKinds.find(hash);
+    *found = it != m_requestKinds.end();
+    if (!*found)
+        return {};
+    const QString kind = it.value();
+    m_requestKinds.erase(it);
+    m_requestOrder.removeOne(hash);
+    return kind;
 }
 
 void OnesecretUiBackend::ensureDelivery(std::function<void(bool)> done)
@@ -1890,47 +1953,69 @@ void OnesecretUiBackend::ensureDelivery(std::function<void(bool)> done)
                    const QString& source, qlonglong) {
                 onWireMessage(hash, contentTopic, payload, source);
             });
+        // delivery_module 0.4 keys every send event by the message hash that
+        // sendAsync returned (0.3 used a separate request id). An event can
+        // beat the sendAsync reply; it waits in a small buffer until then.
         modules().delivery_module.onMessageSent(
-            [this](const QString& requestId, const QString&, qlonglong) {
-                const QString kind = m_requestKinds.take(requestId);
-                if (lastError().startsWith(QLatin1String("Send failed")))
-                    setLastError(QString());
-                if (kind.startsWith(QLatin1String("release:"))) {
-                    const QString id = kind.section(QLatin1Char(':'), 1, 1);
-                    const QString fp = kind.section(QLatin1Char(':'), 2, 2);
-                    auto it = m_secrets.find(id);
-                    if (it != m_secrets.end()) {
-                        for (Reader& r : it->readers)
-                            if (r.fp == fp && !r.confirmed)
-                                r.confirmed = true;
-                        saveSecret(*it);
-                        rebuildSentList();
-                    }
+            [this](const QString& messageHash, qlonglong) {
+                bool found = false;
+                const QString kind = takeRequestKind(messageHash, &found);
+                if (!found) {
+                    bufferEarlyEvent(messageHash, EarlyEvent{true, {}, {}});
+                    return;
                 }
+                onSendSucceeded(kind);
             });
         modules().delivery_module.onMessageError(
-            [this](const QString& requestId, const QString&, const QString& error, qlonglong) {
-                const QString kind = m_requestKinds.take(requestId);
-                if (kind.startsWith(QLatin1String("claim:")))
-                    setDeliveryInfo(QStringLiteral("The request could not be sent yet; it will be retried."));
-                else
-                    setLastError(QStringLiteral("Send failed (%1): %2").arg(kind.section(QLatin1Char(':'), 0, 0), error));
-            });
-        modules().delivery_module.onConnectionStateChanged(
-            [this](const QString& status, qlonglong) {
-                const bool was = m_connected;
-                if (status == QLatin1String("Connected")) {
-                    m_connected = true;
-                    setDelivery(QStringLiteral("online"), QStringLiteral("Connected to %1.").arg(preset()));
-                } else if (status == QLatin1String("PartiallyConnected")) {
-                    m_connected = true;
-                    setDelivery(QStringLiteral("partial"), QStringLiteral("Partially connected to %1.").arg(preset()));
-                } else {
-                    m_connected = false;
-                    setDelivery(QStringLiteral("offline"), QStringLiteral("Not connected. Pending secrets wait for the node."));
+            [this](const QString& messageHash, const QString& failure, const QString& error, qlonglong) {
+                bool found = false;
+                const QString kind = takeRequestKind(messageHash, &found);
+                if (!found) {
+                    bufferEarlyEvent(messageHash, EarlyEvent{false, failure, error});
+                    return;
                 }
-                if (m_connected && !was)
-                    beaconSweep();   // pending claims ask now rather than at the next minute
+                onSendFailed(kind, failure, error);
+            });
+        // messagePropagated is not handled. Over mix, messageSent itself comes
+        // on propagation without any store check, so a release marked
+        // "confirmed" means sent, never "stored".
+        modules().delivery_module.onConnectionStateChanged(
+            [this](const QString& status, qlonglong) { applyConnectionStatus(status); });
+        // Both events are broadcast to every app sharing the node. A failed
+        // start or a stop is the only evidence that nobody is starting the
+        // node, and so the only case in which this app starts a node it did
+        // not just start itself (a second start while one is in flight fails,
+        // and delivery_module then stops the node under the other app).
+        modules().delivery_module.onNodeStarted(
+            [this](bool success, const QString& message, qlonglong) {
+                testLog(QStringLiteral("nodeStarted %1 %2").arg(success ? "true" : "false", message));
+                m_ownStartPending = false;
+                m_nodeNeedsStart = !success;
+                m_startError = success ? QString() : message;
+            });
+        modules().delivery_module.onNodeStopped(
+            [this](bool success, const QString& message, qlonglong) {
+                testLog(QStringLiteral("nodeStopped %1 %2").arg(success ? "true" : "false", message));
+                if (!success)
+                    return;   // the stop failed; the node is still as it was
+                m_ownStartPending = false;
+                m_nodeNeedsStart = true;
+                if (m_startError.isEmpty())   // keep a failed start's reason
+                    m_startError = QStringLiteral("the node was stopped");
+                if (!m_deliveryReady)
+                    return;
+                // Ready is lost: the sweep bootstraps again within a minute and
+                // starts the node, then every topic is subscribed again and
+                // unconfirmed releases go out once more.
+                m_deliveryReady = false;
+                m_connected = false;
+                m_releasesResent.clear();
+                for (auto it = m_secrets.begin(); it != m_secrets.end(); ++it)
+                    it->subscribed = false;
+                for (auto it = m_claims.begin(); it != m_claims.end(); ++it)
+                    it->subscribed = false;
+                setDelivery(QStringLiteral("offline"),
+                            QStringLiteral("The delivery node stopped. OneSecret will start it again within a minute."));
             });
     }
     if (m_deliveryReady) {
@@ -1941,39 +2026,340 @@ void OnesecretUiBackend::ensureDelivery(std::function<void(bool)> done)
     if (m_bootstrapping)
         return;
     m_bootstrapping = true;
+    const quint64 gen = ++m_bootGeneration;
+    setDelivery(QStringLiteral("starting"), gen == 1 ? QStringLiteral("Starting the delivery node…")
+                                                     : QStringLiteral("Trying the delivery node again…"));
 
-    auto finish = [this](bool ok) {
-        m_bootstrapping = false;
-        m_deliveryReady = ok;
-        const auto waiters = m_readyWaiters;
-        m_readyWaiters.clear();
-        for (const auto& w : waiters)
-            w(ok);
-        if (ok)
-            refreshConnection();
-    };
-
-    // Probe first: another module (the Chat app) may already own the node, in
-    // which case createNode would be refused and we simply ride on it,
-    // inheriting its preset.
-    modules().delivery_module.getAvailableNodeInfoIDsAsync([this, finish](LogosResult probe) {
-        if (probe.success) {
-            m_nodeAdopted = true;
-            setDelivery(QStringLiteral("starting"), QStringLiteral("Using the delivery node another app started."));
-            finish(true);
-            return;
-        }
-        modules().delivery_module.createNodeAsync(nodeConfig(), [this, finish](LogosResult cr) {
-            if (!cr.success)
-                setDelivery(QStringLiteral("starting"), QStringLiteral("createNode: %1").arg(cr.getError()));
-            modules().delivery_module.startAsync([this, finish](LogosResult sr) {
-                if (!sr.success)
-                    setDelivery(QStringLiteral("error"), QStringLiteral("The delivery node did not start: %1").arg(sr.getError()));
-                // Subscribe is the call that has to succeed; it retries below.
-                finish(true);
+    auto bootstrap = [this, gen]() {
+        modules().delivery_module.createNodeAsync(nodeConfig(), [this, gen](LogosResult cr) {
+            if (gen != m_bootGeneration)
+                return;
+            if (cr.success) {
+                m_nodeCreatedHere = true;
+                m_nodeAdopted = false;
+                testLog(QStringLiteral("created the delivery node"));
+                checkNodeNetwork(gen, [this, gen]() { startOwnedNode(gen); });
+                return;
+            }
+            const QString err = cr.getError();
+            if (!err.contains(QLatin1String("already initialized"), Qt::CaseInsensitive)) {
+                finishBootstrap(false, QStringLiteral("The delivery node could not be created: %1").arg(err));
+                return;
+            }
+            // The node exists. Unless this backend created it in an earlier
+            // attempt, another module did (the Chat app, another Basecamp
+            // app), and it may be on another network or not started.
+            if (!m_nodeCreatedHere && !m_nodeAdopted) {
+                m_nodeAdopted = true;
+                testLog(QStringLiteral("adopting the delivery node another module created"));
+            }
+            checkNodeNetwork(gen, [this, gen]() {
+                if (m_nodeAdopted)
+                    setDelivery(QStringLiteral("starting"), QStringLiteral("Using the delivery node another app set up."));
+                awaitNodeRunning(gen, 0, true);
             });
         });
+    };
+
+    // TEST ONLY, never set by Basecamp: create a node first, as another
+    // module would, so the adopt path runs. "<preset>" (created, never
+    // started), "<preset>,started" (start in flight), "<preset>,stopped"
+    // (created, then stopped, so a stop event is seen), or a whole createNode
+    // config starting with "{" (created, never started).
+    const QString foreign = QProcessEnvironment::systemEnvironment().value(QStringLiteral("ONESECRET_TEST_FOREIGN_NODE"));
+    if (gen == 1 && !foreign.isEmpty()) {
+        const bool raw = foreign.startsWith(QLatin1Char('{'));
+        const QString cfg = raw ? foreign
+                                : QStringLiteral("{\"mode\":\"Core\",\"preset\":\"%1\"}").arg(foreign.section(QLatin1Char(','), 0, 0));
+        const QString then = raw ? QString() : foreign.section(QLatin1Char(','), 1, 1);
+        testLog(QStringLiteral("test hook: creating a foreign delivery node %1 %2").arg(cfg, then));
+        modules().delivery_module.createNodeAsync(cfg, [this, then, bootstrap](LogosResult r) {
+            // getError() throws on a successful result, so only ask on failure.
+            testLog(QStringLiteral("test hook: foreign createNode %1 %2")
+                        .arg(r.success ? "ok" : "failed", r.success ? QString() : r.getError()));
+            // Continue from the event loop, outside this reply's callback.
+            auto next = [this, bootstrap](LogosResult) { QTimer::singleShot(0, &m_sweepTimer, bootstrap); };
+            if (r.success && then == QLatin1String("started"))
+                modules().delivery_module.startAsync(next);
+            else if (r.success && then == QLatin1String("stopped"))
+                modules().delivery_module.stopAsync(next);
+            else
+                QTimer::singleShot(0, &m_sweepTimer, bootstrap);
+        });
+        return;
+    }
+    bootstrap();
+}
+
+// Reads which network the node is on (it is set at createNode, so this works
+// before the node runs) and, for a node another app made, warns when it is
+// not the one this app is set to.
+void OnesecretUiBackend::checkNodeNetwork(quint64 gen, std::function<void()> next)
+{
+    modules().delivery_module.getNodeInfoAsync(QStringLiteral("StoreNodes"), [this, gen, next](LogosResult r) {
+        if (gen != m_bootGeneration)
+            return;
+        m_nodeNetwork = r.success ? networkOfStoreNodes(infoText(r.value)) : QString();
+        m_networkNote.clear();
+        if (m_nodeAdopted && m_nodeNetwork != preset()) {
+            if (m_nodeNetwork.isEmpty())
+                m_networkNote = QStringLiteral("The delivery node another app set up is on a network OneSecret does not recognise. "
+                                               "OneSecret expects %1, so secrets may not reach people there.").arg(preset());
+            else
+                m_networkNote = QStringLiteral("The delivery node another app set up is on %1. "
+                                               "OneSecret expects %2, so secrets only reach people on %1.").arg(m_nodeNetwork, preset());
+            testLog(QStringLiteral("the adopted delivery node is on %1 but OneSecret expects %2%3")
+                        .arg(m_nodeNetwork.isEmpty() ? QStringLiteral("an unknown network") : m_nodeNetwork, preset(),
+                             r.success ? QString() : QStringLiteral(" (StoreNodes unreadable: %1)").arg(r.getError())));
+        } else if (networkLabel() == QLatin1String("logos.test")) {
+            m_networkNote = QStringLiteral("On logos.test, sending needs a network membership. Choose logos.dev if sends fail.");
+        }
+        testLog(QStringLiteral("delivery node network %1 %2")
+                    .arg(m_nodeNetwork.isEmpty() ? QStringLiteral("unknown") : m_nodeNetwork,
+                         m_nodeAdopted ? QStringLiteral("(adopted)") : QStringLiteral("(created here)")));
+        next();
     });
+}
+
+void OnesecretUiBackend::startOwnedNode(quint64 gen)
+{
+    testLog(QStringLiteral("calling start on the delivery node"));
+    m_nodeNeedsStart = false;
+    m_startError.clear();
+    m_ownStartPending = true;
+    modules().delivery_module.startAsync([this, gen](LogosResult sr) {
+        if (gen != m_bootGeneration)
+            return;
+        if (!sr.success) {
+            // Not dispatched, so nothing is in flight: the next attempt may
+            // start it again.
+            m_ownStartPending = false;
+            m_nodeNeedsStart = true;
+            finishBootstrap(false, QStringLiteral("The delivery node did not start: %1").arg(sr.getError()));
+            return;
+        }
+        // start() returns once dispatched; the node is up when it says so.
+        awaitNodeRunning(gen, 0, false);
+    });
+}
+
+// Polls the node's IsRunning item (nodeStarted may have fired before we
+// listened, or for another module's start). With mayStart, a node that is not
+// running is started here only when a failed start or a stop was seen and no
+// start of ours is still in flight. Otherwise another app may be starting it:
+// a second start while one is in flight fails, and delivery_module then stops
+// the node under that app, so this waits for it instead.
+void OnesecretUiBackend::awaitNodeRunning(quint64 gen, int poll, bool mayStart)
+{
+    modules().delivery_module.getNodeInfoAsync(QStringLiteral("IsRunning"), [this, gen, poll, mayStart](LogosResult r) {
+        if (gen != m_bootGeneration)
+            return;
+        if (!r.success) {
+            finishBootstrap(false, QStringLiteral("Could not read the delivery node's state: %1").arg(r.getError()));
+            return;
+        }
+        if (infoText(r.value).compare(QLatin1String("true"), Qt::CaseInsensitive) == 0) {
+            m_ownStartPending = false;
+            m_nodeNeedsStart = false;
+            testLog(QStringLiteral("the delivery node is running"));
+            finishBootstrap(true);
+            return;
+        }
+        if (m_nodeNeedsStart && !m_ownStartPending) {
+            if (mayStart) {
+                testLog(QStringLiteral("the delivery node is not running and a failed start or stop was seen; starting it"));
+                startOwnedNode(gen);
+            } else {
+                finishBootstrap(false, QStringLiteral("The delivery node did not start: %1").arg(m_startError));
+            }
+            return;
+        }
+        if (poll == 0 && mayStart) {
+            testLog(QStringLiteral("the delivery node is not running; waiting for whoever is starting it"));
+            if (m_nodeAdopted)
+                setDelivery(QStringLiteral("starting"),
+                            QStringLiteral("Waiting for another app to finish starting the delivery node."));
+        }
+        if (poll >= kStartWaitPolls) {
+            finishBootstrap(false, mayStart && !m_ownStartPending
+                                       ? QStringLiteral("The delivery node is not running yet. Another app may still be starting it.")
+                                       : QStringLiteral("The delivery node has not finished starting."));
+            return;
+        }
+        QTimer::singleShot(kStartPollMs, &m_sweepTimer, [this, gen, poll, mayStart]() {
+            awaitNodeRunning(gen, poll + 1, mayStart);
+        });
+    });
+}
+
+// Delivery setup lines go to stderr and, when the test-only
+// ONESECRET_TEST_LOG names a file, are appended there too (the dev host does
+// not always keep the UI host's stderr).
+void OnesecretUiBackend::testLog(const QString& line)
+{
+    const QByteArray text = "onesecret: " + line.toUtf8() + '\n';
+    fputs(text.constData(), stderr);
+    static const QString path = QProcessEnvironment::systemEnvironment().value(QStringLiteral("ONESECRET_TEST_LOG"));
+    if (path.isEmpty())
+        return;
+    QFile f(path);
+    if (f.open(QIODevice::Append | QIODevice::Text))
+        f.write(QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs).toUtf8() + ' ' + text);
+}
+
+// A failed bootstrap leaves the backend not ready, so the minute sweep, a
+// status refresh or the next user action tries the whole thing again.
+void OnesecretUiBackend::finishBootstrap(bool ok, const QString& error)
+{
+    m_bootstrapping = false;
+    m_deliveryReady = ok;
+    if (!ok) {
+        testLog(QStringLiteral("delivery bootstrap failed: %1").arg(error));
+        QString e = error.trimmed();
+        if (!e.endsWith(QLatin1Char('.')))
+            e += QLatin1Char('.');
+        setDelivery(QStringLiteral("error"), e + QStringLiteral(" OneSecret will try again in a minute."));
+    }
+    const auto waiters = m_readyWaiters;
+    m_readyWaiters.clear();
+    for (const auto& w : waiters)
+        w(ok);
+    if (ok) {
+        refreshConnection();
+        resubscribeAll();
+    }
+}
+
+// Every topic this Basecamp answers for or waits on that is not subscribed
+// yet: after the bootstrap, on reconnect, on a status refresh and every
+// minute, so a subscribe that gave up during a slow start is tried again.
+// With store catch-up a subscribe replays what arrived while we were away.
+void OnesecretUiBackend::resubscribeAll()
+{
+    if (!m_deliveryReady)
+        return;
+    QStringList secrets, claims;
+    for (auto it = m_secrets.cbegin(); it != m_secrets.cend(); ++it)
+        if (!it->subscribed)
+            secrets << it.key();
+    for (auto it = m_claims.cbegin(); it != m_claims.cend(); ++it)
+        if (!it->subscribed)
+            claims << it.key();
+    for (const QString& id : secrets)
+        subscribeSecret(id);
+    for (const QString& id : claims)
+        subscribeClaim(id, false);
+}
+
+void OnesecretUiBackend::subscribeSecret(const QString& id)
+{
+    auto it = m_secrets.find(id);
+    if (!m_deliveryReady || it == m_secrets.end() || it->subscribed || m_subscribing.contains(it->topic))
+        return;
+    const QString topic = it->topic;
+    m_subscribing.insert(topic);
+    subscribeTopic(topic, [this, id, topic](bool ok) {
+        m_subscribing.remove(topic);
+        auto s = m_secrets.find(id);
+        if (s == m_secrets.end()) {
+            if (ok)
+                unsubscribeTopic(topic);   // forgotten meanwhile
+            return;
+        }
+        s->subscribed = ok;
+        if (ok)
+            resendUnconfirmedReleases();
+    });
+}
+
+void OnesecretUiBackend::subscribeClaim(const QString& id, bool askQuickly)
+{
+    auto it = m_claims.find(id);
+    if (!m_deliveryReady || it == m_claims.end() || it->subscribed || m_subscribing.contains(it->topic))
+        return;
+    const QString topic = it->topic;
+    m_subscribing.insert(topic);
+    subscribeTopic(topic, [this, id, topic, askQuickly](bool ok) {
+        m_subscribing.remove(topic);
+        auto c = m_claims.find(id);
+        if (c == m_claims.end()) {
+            if (ok)
+                unsubscribeTopic(topic);
+            return;
+        }
+        c->subscribed = ok;
+        if (!ok || c->state != QLatin1String("claiming"))
+            return;
+        publishClaimBeacon(*c);
+        if (!askQuickly)
+            return;
+        // While the sender may well be online right now, ask again twice
+        // quickly; after that the 60 s sweep takes over at a 10-minute cadence.
+        for (int delay : {15000, 40000}) {
+            QTimer::singleShot(delay, &m_sweepTimer, [this, id]() {
+                auto c3 = m_claims.find(id);
+                if (c3 != m_claims.end() && c3->state == QLatin1String("claiming") && c3->subscribed)
+                    publishClaimBeacon(*c3);
+            });
+        }
+    });
+}
+
+// messageSent: the node reports the message sent. On the plain path that
+// follows a store check; over mix it comes on propagation alone, so the
+// release is marked sent and nothing here claims a store node kept it.
+void OnesecretUiBackend::onSendSucceeded(const QString& kind)
+{
+    if (lastError().startsWith(QLatin1String("Could not send")))
+        setLastError(QString());
+    if (!kind.startsWith(QLatin1String("release:")))
+        return;
+    const QString id = kind.section(QLatin1Char(':'), 1, 1);
+    const QString fp = kind.section(QLatin1Char(':'), 2, 2);
+    auto it = m_secrets.find(id);
+    if (it == m_secrets.end())
+        return;
+    for (Reader& r : it->readers)
+        if (r.fp == fp && !r.confirmed)
+            r.confirmed = true;
+    saveSecret(*it);
+    rebuildSentList();
+}
+
+// failure is "NotPropagated" (no peer took it) or "NotStored" (it went out,
+// no store node confirmed it), or empty when sendAsync itself refused. An
+// unconfirmed release is sent again at the next start or when its reader
+// asks again. The raw kind is logged, never shown.
+void OnesecretUiBackend::onSendFailed(const QString& kind, const QString& failure, const QString& error)
+{
+    const QString what = kind.section(QLatin1Char(':'), 0, 0);
+    // A byte-identical resend (a repeated claim, receipt or release) has the
+    // same hash as the copy already on the network, so relays drop it as
+    // "already-seen". That copy went out: count it as sent, show no error.
+    if (error.contains(QLatin1String("already-seen"), Qt::CaseInsensitive)) {
+        testLog(QStringLiteral("send of %1 dropped as already seen; the earlier copy is out").arg(what));
+        onSendSucceeded(kind);
+        return;
+    }
+    testLog(QStringLiteral("send failed: %1 %2 %3").arg(what, failure, error));
+    if (what == QLatin1String("claim")) {
+        setDeliveryInfo(QStringLiteral("The request could not be sent yet; it will be retried."));
+        return;
+    }
+    if (failure == QLatin1String("NotStored")) {
+        if (what == QLatin1String("release"))
+            setDeliveryInfo(QStringLiteral("A key was sent. No storage node confirmed keeping a copy yet, so OneSecret "
+                                           "will send it again at its next start or when the reader asks again."));
+        return;
+    }
+    const QString label = what == QLatin1String("release") ? QStringLiteral("key")
+                        : what == QLatin1String("gone")    ? QStringLiteral("notice that a secret is gone")
+                        : what == QLatin1String("ack")     ? QStringLiteral("read receipt")
+                                                           : QStringLiteral("message");
+    const QString reason = failure == QLatin1String("NotPropagated")
+        ? QStringLiteral("No peer on the network took it.")
+        : (error.isEmpty() ? QStringLiteral("The delivery node gave no reason.") : error);
+    setLastError(QStringLiteral("Could not send the %1. %2").arg(label, reason));
 }
 
 void OnesecretUiBackend::subscribeTopic(const QString& topic, std::function<void(bool)> done)
@@ -1995,7 +2381,7 @@ void OnesecretUiBackend::subscribeTopic(const QString& topic, std::function<void
                 QTimer::singleShot(kSubscribeRetryMs, [self, left]() { (*self)(left - 1); });
                 return;
             }
-            setDelivery(QStringLiteral("error"), QStringLiteral("Could not subscribe: %1").arg(r.getError()));
+            setDelivery(QStringLiteral("error"), QStringLiteral("Could not start listening for a secret yet: %1. OneSecret will try again in a minute.").arg(r.getError()));
             done(false);
         });
     };
@@ -2019,17 +2405,30 @@ void OnesecretUiBackend::publish(const QString& topic, const osc::Bytes& from, Q
     const QByteArray payload = QJsonDocument(obj).toJson(QJsonDocument::Compact);
     modules().delivery_module.sendAsync(topic, payload, [this, kind](LogosResult r) {
         if (!r.success) {
-            if (kind.startsWith(QLatin1String("claim:")))
-                setDeliveryInfo(QStringLiteral("The request could not be sent yet; it will be retried."));
-            else
-                setLastError(QStringLiteral("Send failed (%1): %2").arg(kind.section(QLatin1Char(':'), 0, 0), r.getError()));
+            onSendFailed(kind, QString(), r.getError());
             return;
         }
-        const QString requestId = r.value.toString();
-        if (!requestId.isEmpty())
-            m_requestKinds.insert(requestId, kind);
-        while (m_requestKinds.size() > 500)
-            m_requestKinds.erase(m_requestKinds.begin());
+        const QString messageHash = r.value.toString();
+        if (messageHash.isEmpty())
+            return;
+        // The event may already be here.
+        auto early = m_earlyEvents.find(messageHash);
+        if (early != m_earlyEvents.end()) {
+            const EarlyEvent ev = early.value();
+            m_earlyEvents.erase(early);
+            m_earlyOrder.removeOne(messageHash);
+            if (ev.sent)
+                onSendSucceeded(kind);
+            else
+                onSendFailed(kind, ev.failure, ev.error);
+            return;
+        }
+        if (m_requestKinds.contains(messageHash))
+            m_requestOrder.removeOne(messageHash);
+        m_requestKinds.insert(messageHash, kind);
+        m_requestOrder.enqueue(messageHash);
+        while (m_requestOrder.size() > kRequestKindsCap)
+            m_requestKinds.remove(m_requestOrder.dequeue());
     });
 }
 
@@ -2082,19 +2481,6 @@ void OnesecretUiBackend::refreshConnection()
             setDelivery(QStringLiteral("offline"), QStringLiteral("Node status unavailable: %1").arg(r.getError()));
             return;
         }
-        const QString st = r.value.toString();
-        const bool was = m_connected;
-        if (st == QLatin1String("Connected")) {
-            m_connected = true;
-            setDelivery(QStringLiteral("online"), QStringLiteral("Connected to %1%2.").arg(preset(), m_nodeAdopted ? QStringLiteral(" (node started by another app)") : QString()));
-        } else if (st == QLatin1String("PartiallyConnected")) {
-            m_connected = true;
-            setDelivery(QStringLiteral("partial"), QStringLiteral("Partially connected to %1.").arg(preset()));
-        } else {
-            m_connected = false;
-            setDelivery(QStringLiteral("offline"), QStringLiteral("Not connected. Pending secrets wait for the node."));
-        }
-        if (m_connected && !was)
-            beaconSweep();
+        applyConnectionStatus(r.value.toString());
     });
 }
